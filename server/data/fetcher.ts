@@ -1,6 +1,9 @@
 /**
  * Data fetcher — single OHLCV fetch per ticker with fallback chain:
- *   FMP (primary) → Finnhub → Alpha Vantage (last resort)
+ *   FMP stable API (primary) → Alpha Vantage (fallback)
+ *
+ * Weekly candles are resampled from daily data — no extra API call needed.
+ * Quote: FMP → Finnhub → Alpha Vantage
  *
  * Returns daily (1yr) + weekly (5yr) candles + a live quote.
  * All 10 analysis modules consume this shared dataset — zero duplicate API calls.
@@ -18,7 +21,7 @@ const FMP_KEY = process.env.FMP_API_KEY!;
 const FINNHUB_KEY = process.env.FINNHUB_API_KEY!;
 const AV_KEY = process.env.ALPHA_VANTAGE_API_KEY!;
 
-const FMP_BASE = "https://financialmodelingprep.com/api/v3";
+const FMP_BASE = "https://financialmodelingprep.com/stable";
 const FINNHUB_BASE = "https://finnhub.io/api/v1";
 const AV_BASE = "https://www.alphavantage.co/query";
 
@@ -26,49 +29,59 @@ const http = axios.create({ timeout: 15_000 });
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-function unixNow(): number {
-  return Math.floor(Date.now() / 1000);
-}
-
-function unixDaysAgo(days: number): number {
-  return unixNow() - days * 86_400;
-}
-
 function sortDesc(candles: OHLCVCandle[]): OHLCVCandle[] {
   return candles.sort(
     (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
   );
 }
 
-// ─── FMP ────────────────────────────────────────────────────────────────────
+/**
+ * Resample daily candles to weekly (week ending Sunday/Friday).
+ * Groups by ISO week, takes OHLCV aggregate.
+ */
+function resampleToWeekly(daily: OHLCVCandle[]): OHLCVCandle[] {
+  const byWeek: Record<string, OHLCVCandle[]> = {};
 
-async function fmpDailyCandles(ticker: string): Promise<OHLCVCandle[]> {
-  const url = `${FMP_BASE}/historical-price-full/${ticker}?timeseries=365&apikey=${FMP_KEY}`;
-  const { data } = await http.get(url);
-  if (!data?.historical?.length) throw new Error("FMP daily: no data");
+  for (const c of daily) {
+    const d = new Date(c.date);
+    // ISO week key: year + week number
+    const day = d.getDay(); // 0=Sun
+    const daysToFriday = (5 - day + 7) % 7;
+    const friday = new Date(d);
+    friday.setDate(d.getDate() + daysToFriday);
+    const key = friday.toISOString().split("T")[0];
+    if (!byWeek[key]) byWeek[key] = [];
+    byWeek[key].push(c);
+  }
 
   return sortDesc(
-    data.historical.map((d: Record<string, number | string>) => ({
-      date: String(d.date),
-      open: Number(d.open),
-      high: Number(d.high),
-      low: Number(d.low),
-      close: Number(d.close),
-      volume: Number(d.volume),
-    }))
+    Object.entries(byWeek).map(([weekEnd, candles]) => {
+      // candles are in desc order; oldest is last in array
+      const sorted = candles.sort(
+        (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+      );
+      return {
+        date: weekEnd,
+        open: sorted[0].open,
+        high: Math.max(...sorted.map((c) => c.high)),
+        low: Math.min(...sorted.map((c) => c.low)),
+        close: sorted[sorted.length - 1].close,
+        volume: sorted.reduce((s, c) => s + c.volume, 0),
+      };
+    })
   );
 }
 
-async function fmpWeeklyCandles(ticker: string): Promise<OHLCVCandle[]> {
-  // FMP returns weekly OHLCV via the chart endpoint
-  const url = `${FMP_BASE}/historical-chart/1week/${ticker}?apikey=${FMP_KEY}`;
+// ─── FMP (stable API) ────────────────────────────────────────────────────────
+
+async function fmpDailyCandles(ticker: string): Promise<OHLCVCandle[]> {
+  const url = `${FMP_BASE}/historical-price-eod/full?symbol=${ticker}&apikey=${FMP_KEY}`;
   const { data } = await http.get(url);
-  if (!Array.isArray(data) || !data.length)
-    throw new Error("FMP weekly: no data");
+  if (!Array.isArray(data) || !data.length) throw new Error("FMP daily: no data");
 
   return sortDesc(
     data.map((d: Record<string, number | string>) => ({
-      date: String(d.date).split(" ")[0], // strip time component
+      date: String(d.date).split("T")[0],
       open: Number(d.open),
       high: Number(d.high),
       low: Number(d.low),
@@ -79,78 +92,19 @@ async function fmpWeeklyCandles(ticker: string): Promise<OHLCVCandle[]> {
 }
 
 async function fmpQuote(ticker: string): Promise<LiveQuote> {
-  const url = `${FMP_BASE}/quote/${ticker}?apikey=${FMP_KEY}`;
+  const url = `${FMP_BASE}/quote?symbol=${ticker}&apikey=${FMP_KEY}`;
   const { data } = await http.get(url);
   if (!Array.isArray(data) || !data[0]) throw new Error("FMP quote: no data");
   const q = data[0];
   return {
     price: Number(q.price),
     change: Number(q.change),
-    changePercent: Number(q.changesPercentage),
+    changePercent: Number(q.changePercentage),
     high: Number(q.dayHigh),
     low: Number(q.dayLow),
     open: Number(q.open),
     previousClose: Number(q.previousClose),
     volume: Number(q.volume),
-    timestamp: new Date().toISOString(),
-  };
-}
-
-// ─── Finnhub ─────────────────────────────────────────────────────────────────
-
-async function finnhubDailyCandles(ticker: string): Promise<OHLCVCandle[]> {
-  const from = unixDaysAgo(365);
-  const to = unixNow();
-  const url = `${FINNHUB_BASE}/stock/candle?symbol=${ticker}&resolution=D&from=${from}&to=${to}&token=${FINNHUB_KEY}`;
-  const { data } = await http.get(url);
-  if (data.s !== "ok" || !data.c?.length)
-    throw new Error("Finnhub daily: no data");
-
-  return sortDesc(
-    (data.t as number[]).map((ts: number, i: number) => ({
-      date: new Date(ts * 1000).toISOString().split("T")[0],
-      open: data.o[i],
-      high: data.h[i],
-      low: data.l[i],
-      close: data.c[i],
-      volume: data.v[i],
-    }))
-  );
-}
-
-async function finnhubWeeklyCandles(ticker: string): Promise<OHLCVCandle[]> {
-  const from = unixDaysAgo(365 * 5);
-  const to = unixNow();
-  const url = `${FINNHUB_BASE}/stock/candle?symbol=${ticker}&resolution=W&from=${from}&to=${to}&token=${FINNHUB_KEY}`;
-  const { data } = await http.get(url);
-  if (data.s !== "ok" || !data.c?.length)
-    throw new Error("Finnhub weekly: no data");
-
-  return sortDesc(
-    (data.t as number[]).map((ts: number, i: number) => ({
-      date: new Date(ts * 1000).toISOString().split("T")[0],
-      open: data.o[i],
-      high: data.h[i],
-      low: data.l[i],
-      close: data.c[i],
-      volume: data.v[i],
-    }))
-  );
-}
-
-async function finnhubQuote(ticker: string): Promise<LiveQuote> {
-  const url = `${FINNHUB_BASE}/quote?symbol=${ticker}&token=${FINNHUB_KEY}`;
-  const { data } = await http.get(url);
-  if (!data?.c) throw new Error("Finnhub quote: no data");
-  return {
-    price: data.c,
-    change: data.d,
-    changePercent: data.dp,
-    high: data.h,
-    low: data.l,
-    open: data.o,
-    previousClose: data.pc,
-    volume: 0, // Finnhub basic quote doesn't return volume
     timestamp: new Date().toISOString(),
   };
 }
@@ -174,12 +128,12 @@ type AVWeeklyEntry = {
 };
 
 async function avDailyCandles(ticker: string): Promise<OHLCVCandle[]> {
-  const url = `${AV_BASE}?function=TIME_SERIES_DAILY&symbol=${ticker}&outputsize=compact&apikey=${AV_KEY}`;
+  const url = `${AV_BASE}?function=TIME_SERIES_DAILY&symbol=${ticker}&outputsize=full&apikey=${AV_KEY}`;
   const { data } = await http.get(url);
   const series = data["Time Series (Daily)"] as
     | Record<string, AVDailyEntry>
     | undefined;
-  if (!series) throw new Error("AV daily: no data");
+  if (!series) throw new Error(`AV daily: no data (${JSON.stringify(data).slice(0, 200)})`);
 
   return sortDesc(
     Object.entries(series).map(([date, d]) => ({
@@ -199,7 +153,7 @@ async function avWeeklyCandles(ticker: string): Promise<OHLCVCandle[]> {
   const series = data["Weekly Time Series"] as
     | Record<string, AVWeeklyEntry>
     | undefined;
-  if (!series) throw new Error("AV weekly: no data");
+  if (!series) throw new Error(`AV weekly: no data (${JSON.stringify(data).slice(0, 200)})`);
 
   return sortDesc(
     Object.entries(series).map(([date, d]) => ({
@@ -231,23 +185,41 @@ async function avQuote(ticker: string): Promise<LiveQuote> {
   };
 }
 
+// ─── Finnhub (quote only — free tier) ───────────────────────────────────────
+
+async function finnhubQuote(ticker: string): Promise<LiveQuote> {
+  const url = `${FINNHUB_BASE}/quote?symbol=${ticker}&token=${FINNHUB_KEY}`;
+  const { data } = await http.get(url);
+  if (!data?.c) throw new Error("Finnhub quote: no data");
+  return {
+    price: data.c,
+    change: data.d,
+    changePercent: data.dp,
+    high: data.h,
+    low: data.l,
+    open: data.o,
+    previousClose: data.pc,
+    volume: 0,
+    timestamp: new Date().toISOString(),
+  };
+}
+
 // ─── Fallback orchestrator ───────────────────────────────────────────────────
 
 async function withFallback<T>(
   label: string,
-  fns: Array<() => Promise<T>>
+  fns: Array<{ source: DataSource; fn: () => Promise<T> }>
 ): Promise<{ value: T; source: DataSource }> {
-  const sources: DataSource[] = ["fmp", "finnhub", "alphavantage"];
   const errors: string[] = [];
 
-  for (let i = 0; i < fns.length; i++) {
+  for (const { source, fn } of fns) {
     try {
-      const value = await fns[i]();
-      return { value, source: sources[i] };
+      const value = await fn();
+      return { value, source };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${sources[i]}: ${msg}`);
-      console.warn(`[fetcher] ${label} ${sources[i]} failed — ${msg}`);
+      errors.push(`${source}: ${msg}`);
+      console.warn(`[fetcher] ${label} ${source} failed — ${msg}`);
     }
   }
 
@@ -261,25 +233,31 @@ async function withFallback<T>(
 export async function fetchStockData(ticker: string): Promise<StockData> {
   const sym = ticker.toUpperCase().trim();
 
-  const [dailyResult, weeklyResult, quoteResult] = await Promise.all([
-    withFallback(`${sym} daily`, [
-      () => fmpDailyCandles(sym),
-      () => finnhubDailyCandles(sym),
-      () => avDailyCandles(sym),
-    ]),
-    withFallback(`${sym} weekly`, [
-      () => fmpWeeklyCandles(sym),
-      () => finnhubWeeklyCandles(sym),
-      () => avWeeklyCandles(sym),
-    ]),
-    withFallback(`${sym} quote`, [
-      () => fmpQuote(sym),
-      () => finnhubQuote(sym),
-      () => avQuote(sym),
-    ]),
+  // Fetch daily candles — FMP gives 5yrs, AV also gives full history
+  const dailyResult = await withFallback(`${sym} daily`, [
+    { source: "fmp", fn: () => fmpDailyCandles(sym) },
+    { source: "alphavantage", fn: () => avDailyCandles(sym) },
   ]);
 
-  // Sanity check — need at least 50 daily candles for meaningful analysis
+  // Weekly: resample from daily (saves an API call) — fall back to AV weekly if needed
+  let weeklyResult: { value: OHLCVCandle[]; source: DataSource };
+  try {
+    const weekly = resampleToWeekly(dailyResult.value);
+    if (weekly.length < 30) throw new Error("Resampled weekly too short");
+    weeklyResult = { value: weekly, source: dailyResult.source };
+  } catch {
+    weeklyResult = await withFallback(`${sym} weekly`, [
+      { source: "alphavantage", fn: () => avWeeklyCandles(sym) },
+    ]);
+  }
+
+  // Quote: FMP → Finnhub → AV
+  const quoteResult = await withFallback(`${sym} quote`, [
+    { source: "fmp", fn: () => fmpQuote(sym) },
+    { source: "finnhub", fn: () => finnhubQuote(sym) },
+    { source: "alphavantage", fn: () => avQuote(sym) },
+  ]);
+
   if (dailyResult.value.length < 50) {
     throw new Error(
       `Insufficient data for ${sym}: only ${dailyResult.value.length} daily candles`
@@ -297,8 +275,7 @@ export async function fetchStockData(ticker: string): Promise<StockData> {
 }
 
 /**
- * Fetch multiple tickers in parallel (capped at 5 concurrent to respect rate limits).
- * Returns { data, errors } — partial failures don't abort the whole batch.
+ * Fetch multiple tickers in parallel (capped at 5 concurrent).
  */
 export async function fetchMultiple(tickers: string[]): Promise<{
   data: Record<string, StockData>;
@@ -308,7 +285,6 @@ export async function fetchMultiple(tickers: string[]): Promise<{
   const data: Record<string, StockData> = {};
   const errors: Record<string, string> = {};
 
-  // Process in chunks
   for (let i = 0; i < tickers.length; i += CONCURRENCY) {
     const chunk = tickers.slice(i, i + CONCURRENCY);
     await Promise.all(
